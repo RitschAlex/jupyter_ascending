@@ -4,7 +4,8 @@ from typing import Dict
 from typing import Optional
 
 from loguru import logger
-from aiohttp import ClientSession
+from asyncio import TimeoutError
+from aiohttp import ClientSession, ClientTimeout, ClientConnectorError
 
 from ..jsonrpc_utils import parse, request, method
 from ..jsonrpc_utils import async_dispatch as dispatch
@@ -14,9 +15,9 @@ from jupyter_ascending._environment import SYNC_EXTENSION
 from jupyter_ascending.errors import UnableToFindNotebookException
 from jupyter_ascending.functional import get_matching_tail_tokens
 
-from jupyter_server.utils import url_path_join  # type: ignore
-from jupyter_server.auth.decorator import allow_unauthenticated  # type: ignore
-from jupyter_server.base.handlers import JupyterHandler as IPythonHandler  # type: ignore
+from jupyter_server.utils import url_path_join
+from jupyter_server.auth.decorator import allow_unauthenticated
+from jupyter_server.base.handlers import JupyterHandler as IPythonHandler
 
 _REGISTERED_SERVERS: Dict[str, int] = {}
 
@@ -86,9 +87,12 @@ async def perform_notebook_request(notebook_path: str, command_name: str,
                                    data: Dict[str, Any]) -> Result:
     """Receives a command from the client library, picks the notebook that matches
     the filepath, and forwards the command along to that notebook."""
+
     logger.debug("Performing notebook request... ")
     try:
-        notebook_server = get_server_for_notebook(notebook_path)
+        registered_name, notebook_port = _find_notebook_server(notebook_path)
+        notebook_server = _make_url(notebook_port)
+
     except UnableToFindNotebookException as e:
         message = f"""\
 Unable to find a paired notebook for {notebook_path} in registered notebooks: {_REGISTERED_SERVERS}.
@@ -96,25 +100,48 @@ Either a properly named notebook (ending in .{SYNC_EXTENSION}.ipynb) is not runn
 
 Exception details:
 {e}"""
+
         logger.warning(message)
         return Error(1, message)
 
-    async with ClientSession() as session:
-        json = request(command_name, params=dict(data=data))
-        async with session.post(notebook_server, json=json) as response:
-            response = parse(await response.json())
-    if not isinstance(response, Ok):
-        message = f"Got failed response from notebook: {response}"
-        logger.error(message)
+    timeout = ClientTimeout(total=6.0)
+    try:
+        async with ClientSession() as session:
+            json = request(command_name, params=dict(data=data))
+            async with session.post(notebook_server,
+                                    json=json,
+                                    timeout=timeout) as response:
+                response = parse(await response.json())
+
+        if not isinstance(response, Ok):
+            message = f"Notebook server at {notebook_server} returned an error: {response.message}"
+            logger.warning(message)
+            return Error(1, message)
+
+        return Success()
+
+    except ClientConnectorError as e:
+        # Dead port, compare and delete
+        if _REGISTERED_SERVERS.get(registered_name) == notebook_port:
+            _REGISTERED_SERVERS.pop(registered_name, None)
+            logger.warning(
+                "Notebook server at {} is dead, removing from registered servers",
+                notebook_server)
+        return Error(
+            1,
+            f"Unable to connect to notebook server at {notebook_server}: {e}")
+
+    except TimeoutError as e:
+        message = f"Timeout while trying to connect to notebook server at {notebook_server}: {e}"
+        logger.warning(message)
         return Error(1, message)
-    return Success()
 
 
 def _make_url(notebook_port: int):
     return f"http://localhost:{notebook_port}/nbclassic"
 
 
-def get_server_for_notebook(notebook_str: str) -> Optional[str]:
+def _find_notebook_server(notebook_str: str) -> tuple[str, int]:
     """Get the URL to the server running on the Jupyter notebook that best matches this filename."""
     # Normalize to notebook path
     notebook_str = notebook_str.replace(f".{SYNC_EXTENSION}.py",
@@ -164,7 +191,12 @@ def get_server_for_notebook(notebook_str: str) -> Optional[str]:
         notebook_port = _REGISTERED_SERVERS[best_scores[0]]
 
         logger.debug("Found server at port {}", notebook_port)
-        return _make_url(notebook_port)
+        return (best_scores[0], notebook_port)
     else:
         raise UnableToFindNotebookException(
             f"Could not find server for notebook_str: {notebook_str}")
+
+
+def get_server_for_notebook(notebook_str: str) -> str:
+    _, notebook_port = _find_notebook_server(notebook_str)
+    return _make_url(notebook_port)
