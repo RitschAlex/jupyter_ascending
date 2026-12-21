@@ -77,8 +77,10 @@ function setupComm(panel: NotebookPanel, kernel: Kernel.IKernelConnection) {
         case 'get_status':
           console.log('Sending the status message from the backend');
           get_status(panel, comm);
+          break;
         case 'status':
           console.log('Status message from the backend');
+          break;
         case 'op_code__delete_cells':
           op_code__delete_cells(panel, data);
           break;

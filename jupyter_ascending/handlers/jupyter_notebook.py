@@ -8,9 +8,6 @@ import queue
 import threading
 
 from typing import Any
-from typing import Dict
-from typing import List
-from typing import Optional
 from typing import Type
 
 from pathlib import Path
@@ -204,7 +201,7 @@ def dispatch_json_request(f):
     request_type = signature(
         f).parameters["request_type"].annotation.__args__[0]
 
-    def wrapped(data: Dict) -> Result:
+    def wrapped(data: dict) -> Result:
         return Success(f(request_type, data))
 
     wrapped.__name__ = request_type.__name__
@@ -216,7 +213,7 @@ def dispatch_json_request(f):
 def handle_execute_request(request_type: Type[ExecuteRequest],
                            data: dict) -> str:
     """JSON-RPC request handler for 'execute cell'"""
-    request = request_type(**data)
+    request = request_type.from_dict(data)
 
     comm = make_comm()
     execute_cell_contents(comm, request.cell_index)
@@ -228,7 +225,7 @@ def handle_execute_request(request_type: Type[ExecuteRequest],
 def handle_execute_all_request(request_type: Type[ExecuteAllRequest],
                                data: dict) -> str:
     """JSON-RPC request handler for 'execute all cells'"""
-    request = request_type(**data)
+    request = request_type.from_dict(data)
 
     # TODO: Remind myself why I don't need to say the filename here...
     with _merge_lock:
@@ -242,7 +239,7 @@ def handle_execute_all_request(request_type: Type[ExecuteAllRequest],
 def handle_sync_request(request_type: Type[SyncRequest], data: dict) -> str:
     """JSON-RPC request handler for 'sync'"""
 
-    request = request_type(**data)
+    request = request_type.from_dict(data)
 
     # We lock here because updating the notebook isn't threadsafe.
     # If we got two sync requests simultaneously without a lock,
@@ -261,7 +258,7 @@ def handle_sync_request(request_type: Type[SyncRequest], data: dict) -> str:
 def handle_focus_cell_request(request_type: Type[FocusCellRequest],
                               data: dict) -> str:
     """JSON-RPC request handler for 'focus cell'"""
-    request = request_type(**data)
+    request = request_type.from_dict(data)
 
     print(request)
     raise NotImplementedError
@@ -285,7 +282,7 @@ def handle_get_status_request(request_type: Type[GetStatusRequest],
 def handle_restart_request(request_type: Type[RestartRequest],
                            data: dict) -> str:
     """JSON-RPC request handler for 'restart'"""
-    request = request_type(**data)
+    request = request_type.from_dict(data)
 
     comm = make_comm()
     comm.send({"command": "restart_kernel"})
@@ -298,7 +295,7 @@ def handle_restart_request(request_type: Type[RestartRequest],
 def handle_interrupt_request(request_type: Type[InterruptRequest],
                              data: dict) -> str:
     """JSON-RPC request handler for 'interrupt'"""
-    request = request_type(**data)
+    request = request_type.from_dict(data)
 
     comm = make_comm()
     comm.send({"command": "interrupt_kernel"})
@@ -322,7 +319,7 @@ def make_comm():
 
     jupyter_comm = Comm(target_name=comm_target_name)
 
-    def _get_command(msg) -> Optional[str]:
+    def _get_command(msg) -> str | None:
         return msg["content"]["data"].get("command", None)
 
     @jupyter_comm.on_msg
@@ -346,18 +343,15 @@ def make_comm():
     return jupyter_comm
 
 
-def update_cell_contents(comm: Comm, result: Dict[str, Any]) -> None:
-    # logger.info(Javascript("Jupyter.notebook.get_cells()"))
-    def _transform_jupytext_cells(jupytext_cells) -> List[Dict[str, Any]]:
-        """TODO: what does this do?"""
+def update_cell_contents(comm: Comm, result: dict[str, Any]) -> None:
+
+    def _transform_jupytext_cells(jupytext_cells) -> list[dict[str, Any]]:
         return [{
             "index": i,
+            "cell_type": x["cell_type"],
+            "source": x["source"],
             "output": [],
-            **{
-                k: v
-                for (k, v) in x.items() if k not in {"outputs", "metadata"}
-            }
-        } for i, x in enumerate(result["cells"])]
+        } for i, x in enumerate(jupytext_cells)]
 
     comm.send({
         "command": "start_sync_notebook",
@@ -368,9 +362,10 @@ def update_cell_contents(comm: Comm, result: Dict[str, Any]) -> None:
     # This way we don't release the lock before syncing is done.
     if not _merge_complete_event.wait(timeout=5.0):
         logger.warning("Timed out waiting for syncing to complete.")
+        raise TimeoutError("Timed out waiting for syncing to complete.")
 
 
-def get_output_text(javascript_cell) -> Optional[str]:
+def get_output_text(javascript_cell) -> str | None:
     """Get cell output or return None if no output?"""
     output_tuple = javascript_cell.get("outputs", tuple())
     if not output_tuple:
@@ -392,7 +387,7 @@ def get_output_text(javascript_cell) -> Optional[str]:
 
 
 @logger.catch(reraise=True)
-def merge_notebooks(comm: Comm, result: Dict[str, Any]) -> None:
+def merge_notebooks(comm: Comm, result: dict[str, Any]) -> None:
     javascript_cells = result["javascript_cells"]
     current_notebook = NotebookContents(cells=[
         JupyterCell(
@@ -405,7 +400,7 @@ def merge_notebooks(comm: Comm, result: Dict[str, Any]) -> None:
     ])
 
     new_notebook = NotebookContents(
-        cells=[JupyterCell(**x) for x in result["new_notebook"]])
+        cells=[JupyterCell.from_dict(x) for x in result["new_notebook"]])
 
     opcodes = opcode_merge_cell_contents(current_notebook, new_notebook)
     logger.info("Performing Opcodes...")
