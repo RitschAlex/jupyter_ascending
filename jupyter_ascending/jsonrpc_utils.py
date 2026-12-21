@@ -66,50 +66,74 @@ def method(func: Callable) -> Callable:
     return _default_methods.add(func)
 
 
-def dispatch(request_str: str, methods: Optional[ServerMethods] = None) -> str:
-    method_dict = methods if methods is not None else _default_methods
+def _encode_result(res: Any, req_id: Any) -> str:
+    if isinstance(res, Success):
+        return json.dumps({
+            "jsonrpc": "2.0",
+            "result": res.result,
+            "id": req_id
+        }).decode("utf-8")
+    elif isinstance(res, Error):
+        return _error_response(res.code, res.message, req_id, res.data)
+    else:
+        return json.dumps({
+            "jsonrpc": "2.0",
+            "result": res,
+            "id": req_id
+        }).decode("utf-8")
+
+
+def _parse_request(request_str: str, method_dict: ServerMethods):
 
     try:
         req = json.loads(request_str)
     except json.JSONDecodeError:
-        return json.dumps({
-            "jsonrpc": "2.0",
-            "error": {
-                "code": -32700,
-                "message": "Parse error"
-            },
-            "id": None
-        }).decode("utf-8")
+        err = _error_response(-32700, "Parse error")
+        return None, err
 
     if not isinstance(req, dict):
-        return json.dumps({
-            "jsonrpc": "2.0",
-            "error": {
-                "code": -32600,
-                "message": "Invalid Request"
-            },
-            "id": None
-        }).decode("utf-8")
+        err = _error_response(-32600, "Invalid Request", None)
+        return None, err
 
     req_id = req.get("id")
-    method_name = req.get("method")
 
-    if not isinstance(method_name, str) or method_name not in method_dict:
-        err_response = {
-            "jsonrpc": "2.0",
-            "error": {
-                "code": -32601,
-                "message": "Method not found"
-            },
-            "id": req_id
-        }
-        return json.dumps(err_response).decode("utf-8")
-
-    func = method_dict[method_name]
     params = req.get("params", [])
     if params is None:
         params = []
 
+    method_name = req.get("method")
+    if not isinstance(method_name, str) or method_name not in method_dict:
+        err = _error_response(-32601, "Method not found", req_id)
+        return None, err
+
+    func = method_dict[method_name]
+
+    return (func, params, req_id, method_name), None
+
+
+def _error_response(code: int,
+                    message: str,
+                    req_id: Any = None,
+                    data: Any = None) -> str:
+    return json.dumps({
+        "jsonrpc": "2.0",
+        "error": {
+            "code": code,
+            "message": message,
+            "data": data if data is not None else None,
+        },
+        "id": req_id
+    }).decode("utf-8")
+
+
+def dispatch(request_str: str, methods: Optional[ServerMethods] = None) -> str:
+    method_dict = methods if methods is not None else _default_methods
+    parsed, err = _parse_request(request_str, method_dict)
+
+    if err is not None:
+        return err
+
+    func, params, req_id, method_name = parsed
     try:
         if isinstance(params, dict):
             res = func(**params)
@@ -117,91 +141,23 @@ def dispatch(request_str: str, methods: Optional[ServerMethods] = None) -> str:
             res = func(*params)
         else:
             res = func(params)
-
-        if isinstance(res, Success):
-            return json.dumps({
-                "jsonrpc": "2.0",
-                "result": res.result,
-                "id": req_id
-            }).decode("utf-8")
-        elif isinstance(res, Error):
-            return json.dumps({
-                "jsonrpc": "2.0",
-                "error": {
-                    "code": res.code,
-                    "message": res.message,
-                    "data": res.data
-                },
-                "id": req_id
-            }).decode("utf-8")
-        else:
-            return json.dumps({
-                "jsonrpc": "2.0",
-                "result": res,
-                "id": req_id
-            }).decode("utf-8")
+        return _encode_result(res, req_id)
 
     except Exception as e:
         logger.opt(
             exception=True).error(f"Error in method '{method_name}': {e}")
-        return json.dumps({
-            "jsonrpc": "2.0",
-            "error": {
-                "code": -32603,
-                "message": "Internal error",
-                "data": str(e),
-            },
-            "id": req_id
-        }).decode("utf-8")
+        return _error_response(-32603, "Internal error", req_id, str(e))
 
 
 async def async_dispatch(request_str: str,
                          methods: Optional[ServerMethods] = None) -> str:
-    """Dispatch a JSON-RPC request string to the appropiate method."""
-
     method_dict = methods if methods is not None else _default_methods
+    parsed, err = _parse_request(request_str, method_dict)
 
-    try:
-        req = json.loads(request_str)
-    except json.JSONDecodeError:
-        return json.dumps({
-            "jsonrpc": "2.0",
-            "error": {
-                "code": -32700,
-                "message": "Parse error"
-            },
-            "id": None
-        }).decode("utf-8")
+    if err is not None:
+        return err
 
-    if not isinstance(req, dict):
-        return json.dumps({
-            "jsonrpc": "2.0",
-            "error": {
-                "code": -32600,
-                "message": "Invalid Request"
-            },
-            "id": None
-        }).decode("utf-8")
-
-    req_id = req.get("id")
-    method_name = req.get("method")
-
-    if not isinstance(method_name, str) or method_name not in method_dict:
-        err_response = {
-            "jsonrpc": "2.0",
-            "error": {
-                "code": -32601,
-                "message": "Method not found"
-            },
-            "id": req_id
-        }
-        return json.dumps(err_response).decode("utf-8")
-
-    func = method_dict[method_name]
-    params = req.get("params", [])
-    if params is None:
-        params = []
-
+    func, params, req_id, method_name = parsed
     try:
         if isinstance(params, dict):
             res = await func(**params)
@@ -209,42 +165,12 @@ async def async_dispatch(request_str: str,
             res = await func(*params)
         else:
             res = await func(params)
-
-        if isinstance(res, Success):
-            return json.dumps({
-                "jsonrpc": "2.0",
-                "result": res.result,
-                "id": req_id
-            }).decode("utf-8")
-        elif isinstance(res, Error):
-            return json.dumps({
-                "jsonrpc": "2.0",
-                "error": {
-                    "code": res.code,
-                    "message": res.message,
-                    "data": res.data
-                },
-                "id": req_id
-            }).decode("utf-8")
-        else:
-            return json.dumps({
-                "jsonrpc": "2.0",
-                "result": res,
-                "id": req_id
-            }).decode("utf-8")
+        return _encode_result(res, req_id)
 
     except Exception as e:
         logger.opt(
             exception=True).error(f"Error in method '{method_name}': {e}")
-        return json.dumps({
-            "jsonrpc": "2.0",
-            "error": {
-                "code": -32603,
-                "message": "Internal error",
-                "data": str(e)
-            },
-            "id": req_id
-        }).decode("utf-8")
+        return _error_response(-32603, "Internal error", req_id, str(e))
 
 
 def request(method_name: str, params: Any = None) -> dict[str, Any]:

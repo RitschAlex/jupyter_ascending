@@ -1,48 +1,52 @@
 """Defines messages and data payloads for the JSON-RPC client-server protocol
-+used to send our custom messages to the Jupyter notebook.
++used to send our custom messages to the Jupyter notebook."""
 
-TODO: dataclass looks to be depreciated. Replace with attr.define"""
-from typing import Optional
+from typing import Any
 
-from attr import dataclass
+import attrs
 
 
-@dataclass
+@attrs.define(auto_attribs=True)
 class JsonBaseRequest:
     file_name: str
 
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "JsonBaseRequest":
+        valid_fields = {f.name for f in attrs.fields(cls) if f.init}
+        return cls(**{k: v for k, v in data.items() if k in valid_fields})
 
-@dataclass
+
+@attrs.define(auto_attribs=True)
 class ExecuteRequest(JsonBaseRequest):
     cell_index: int
-    contents: Optional[str]
+    contents: str | None = None
 
 
-@dataclass
+@attrs.define()
 class ExecuteAllRequest(JsonBaseRequest):
     pass
 
 
-@dataclass
+@attrs.define()
 class RestartRequest(JsonBaseRequest):
     pass
 
 
-@dataclass
+@attrs.define()
 class InterruptRequest(JsonBaseRequest):
     pass
 
 
-@dataclass
+@attrs.define(auto_attribs=True)
 class SyncRequest(JsonBaseRequest):
     contents: str
 
 
-@dataclass
+@attrs.define()
 class GetStatusRequest(JsonBaseRequest):
     pass
 
 
-@dataclass
+@attrs.define(auto_attribs=True)
 class FocusCellRequest(JsonBaseRequest):
     cell_index: int
